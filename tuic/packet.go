@@ -318,70 +318,62 @@ func combineFragments(parts []*udpMessage) *udpMessage {
 	return result
 }
 
+func decodeUDPHeader(message *udpMessage, data []byte) uint16 {
+	message.sessionID = binary.BigEndian.Uint16(data[:2])
+	message.packetID = binary.BigEndian.Uint16(data[2:4])
+	message.fragmentTotal = data[4]
+	message.fragmentID = data[5]
+	return binary.BigEndian.Uint16(data[6:8])
+}
+
 func readUDPMessage(message *udpMessage, reader io.Reader) error {
-	err := binary.Read(reader, binary.BigEndian, &message.sessionID)
+	var fixed [8]byte
+	n, err := io.ReadFull(reader, fixed[:])
 	if err != nil {
+		if err == io.ErrUnexpectedEOF {
+			switch n {
+			case 2, 4, 5, 6:
+				return io.EOF
+			}
+		}
 		return err
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.packetID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentTotal)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentID)
-	if err != nil {
-		return err
-	}
-	var dataLength uint16
-	err = binary.Read(reader, binary.BigEndian, &dataLength)
-	if err != nil {
-		return err
-	}
+
+	dataLength := decodeUDPHeader(message, fixed[:])
+
 	message.destination, err = AddressSerializer.ReadAddrPort(reader)
 	if err != nil {
 		return err
 	}
+
 	message.data = buf.NewSize(int(dataLength))
 	_, err = message.data.ReadFullFrom(reader, message.data.FreeLen())
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
 func decodeUDPMessage(message *udpMessage, data []byte) error {
-	reader := bytes.NewReader(data)
-	err := binary.Read(reader, binary.BigEndian, &message.sessionID)
-	if err != nil {
-		return err
+	if len(data) < 8 {
+		switch len(data) {
+		case 0, 2, 4, 5, 6:
+			return io.EOF
+		default:
+			return io.ErrUnexpectedEOF
+		}
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.packetID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentTotal)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentID)
-	if err != nil {
-		return err
-	}
-	var dataLength uint16
-	err = binary.Read(reader, binary.BigEndian, &dataLength)
-	if err != nil {
-		return err
-	}
+
+	dataLength := decodeUDPHeader(message, data[:8])
+	reader := bytes.NewReader(data[8:])
+
+	var err error
 	message.destination, err = AddressSerializer.ReadAddrPort(reader)
 	if err != nil {
 		return err
 	}
+
 	if reader.Len() != int(dataLength) {
 		return io.ErrUnexpectedEOF
 	}
+
 	message.data = buf.As(data[len(data)-reader.Len():])
 	return nil
 }

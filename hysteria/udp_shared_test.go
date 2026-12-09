@@ -47,3 +47,51 @@ func TestSharedHysteriaFragments(t *testing.T) {
 		t.Fatalf("count=%d ids=%d err=%v", count, ids, err)
 	}
 }
+
+func TestDirectUDPHeaderDecode(t *testing.T) {
+	payload := []byte{1, 2, 3, 4, 5}
+
+	for _, host := range []string{
+		"example.org",
+		"203.0.113.1",
+		"2001:db8::1",
+	} {
+		message := udpMessage{
+			sessionID:     0x12345678,
+			packetID:      1234,
+			fragmentID:    1,
+			fragmentTotal: 3,
+			host:          host,
+			port:          443,
+			data:          buf.As(payload),
+		}
+
+		packet := message.pack()
+		var decoded udpMessage
+
+		if err := decodeUDPMessage(&decoded, packet.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+
+		if decoded.sessionID != message.sessionID ||
+			decoded.packetID != message.packetID ||
+			decoded.fragmentID != message.fragmentID ||
+			decoded.fragmentTotal != message.fragmentTotal ||
+			decoded.host != host ||
+			decoded.port != message.port ||
+			!bytes.Equal(decoded.data.Bytes(), payload) {
+			t.Fatal("decoded Hysteria packet differs")
+		}
+
+		for n := 0; n < packet.Len(); n++ {
+			var truncated udpMessage
+			if decodeUDPMessage(&truncated, packet.Bytes()[:n]) == nil {
+				t.Fatalf("accepted truncated packet: %d", n)
+			}
+		}
+
+		decoded.data.Release()
+		packet.Release()
+		message.data.Release()
+	}
+}

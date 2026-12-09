@@ -54,3 +54,61 @@ func TestSharedTUICFragments(t *testing.T) {
 		t.Fatalf("count=%d ids=%d err=%v", count, ids, err)
 	}
 }
+
+func TestDirectUDPHeaderDecode(t *testing.T) {
+	payload := []byte{1, 2, 3, 4, 5}
+
+	for _, address := range []string{
+		"example.org:443",
+		"203.0.113.1:443",
+		"[2001:db8::1]:443",
+	} {
+		message := udpMessage{
+			sessionID:     4321,
+			packetID:      1234,
+			fragmentID:    1,
+			fragmentTotal: 3,
+			destination:   M.ParseSocksaddr(address),
+			data:          buf.As(payload),
+		}
+
+		packet := message.pack()
+		wire := packet.Bytes()[2:]
+
+		for _, stream := range []bool{false, true} {
+			var decoded udpMessage
+			var err error
+
+			if stream {
+				err = readUDPMessage(&decoded, bytes.NewReader(wire))
+			} else {
+				err = decodeUDPMessage(&decoded, wire)
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if decoded.sessionID != message.sessionID ||
+				decoded.packetID != message.packetID ||
+				decoded.fragmentID != message.fragmentID ||
+				decoded.fragmentTotal != message.fragmentTotal ||
+				decoded.destination != message.destination ||
+				!bytes.Equal(decoded.data.Bytes(), payload) {
+				t.Fatal("decoded TUIC packet differs")
+			}
+
+			decoded.data.Release()
+		}
+
+		for n := 0; n < len(wire); n++ {
+			var truncated udpMessage
+			if decodeUDPMessage(&truncated, wire[:n]) == nil {
+				t.Fatalf("accepted truncated packet: %d", n)
+			}
+		}
+
+		packet.Release()
+		message.data.Release()
+	}
+}

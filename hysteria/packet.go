@@ -1,7 +1,6 @@
 package hysteria
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -265,49 +264,50 @@ func combineFragments(parts []*udpMessage) *udpMessage {
 }
 
 func decodeUDPMessage(message *udpMessage, data []byte) error {
-	reader := bytes.NewReader(data)
-	err := binary.Read(reader, binary.BigEndian, &message.sessionID)
-	if err != nil {
-		return err
+	if len(data) < 6 {
+		if len(data) == 0 || len(data) == 4 {
+			return io.EOF
+		}
+		return io.ErrUnexpectedEOF
 	}
-	var hostLen uint16
-	err = binary.Read(reader, binary.BigEndian, &hostLen)
-	if err != nil {
-		return err
+
+	message.sessionID = binary.BigEndian.Uint32(data[:4])
+	hostLen := int(binary.BigEndian.Uint16(data[4:6]))
+	offset := 6 + hostLen
+
+	if len(data) < offset {
+		if len(data) == 6 {
+			return io.EOF
+		}
+		return io.ErrUnexpectedEOF
 	}
-	hostBytes := make([]byte, hostLen)
-	_, err = io.ReadFull(reader, hostBytes)
-	if err != nil {
-		return err
-	}
-	message.host = string(hostBytes)
-	if len(message.host) > 255 {
+
+	if hostLen > 255 {
 		return E.New("fqdn too long")
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.port)
-	if err != nil {
-		return err
+
+	message.host = string(data[6:offset])
+	data = data[offset:]
+
+	if len(data) < 8 {
+		switch len(data) {
+		case 0, 2, 4, 5, 6:
+			return io.EOF
+		default:
+			return io.ErrUnexpectedEOF
+		}
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.packetID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentTotal)
-	if err != nil {
-		return err
-	}
-	var dataLen uint16
-	err = binary.Read(reader, binary.BigEndian, &dataLen)
-	if err != nil {
-		return err
-	}
-	if reader.Len() != int(dataLen) {
+
+	message.port = binary.BigEndian.Uint16(data[:2])
+	message.packetID = binary.BigEndian.Uint16(data[2:4])
+	message.fragmentID = data[4]
+	message.fragmentTotal = data[5]
+	dataLen := int(binary.BigEndian.Uint16(data[6:8]))
+
+	if len(data)-8 != dataLen {
 		return E.New("invalid data length")
 	}
-	message.data = buf.As(data[len(data)-reader.Len():])
+
+	message.data = buf.As(data[8:])
 	return nil
 }
