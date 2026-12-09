@@ -64,16 +64,6 @@ func (m *udpMessage) writeHeader(buffer *buf.Buffer, _ int) {
 	common.Must(protocol.WriteVString(buffer, m.destination))
 }
 
-func (m *udpMessage) pack() *buf.Buffer {
-	return udpcommon.Pack(m.data, m.headerSize(), m.writeHeader)
-}
-
-// SendDatagram copies the bytes before it returns. Use existing headroom
-// where available and restore the original payload view even on an error.
-func (m *udpMessage) withPacked(send func([]byte) error) error {
-	return udpcommon.WithPacked(m.data, m.headerSize(), m.writeHeader, send)
-}
-
 func (m *udpMessage) headerSize() int {
 	return 8 + int(quicvarint.Len(uint64(len(m.destination)))) + len(m.destination)
 }
@@ -226,7 +216,7 @@ func sendUDPMessage(message *udpMessage, send func(*udpMessage) error, nextID fu
 }
 
 func (c *udpPacketConn) writePacket(message *udpMessage) error {
-	return message.withPacked(c.quicConn.SendDatagram)
+	return udpcommon.WithPacked(message.data, message.headerSize(), message.writeHeader, c.quicConn.SendDatagram)
 }
 
 func (c *udpPacketConn) Close() error {

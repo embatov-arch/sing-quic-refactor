@@ -2,6 +2,7 @@ package hysteria2
 
 import (
 	"bytes"
+	"github.com/sagernet/sing-quic/internal/udpcommon"
 	"testing"
 
 	"github.com/sagernet/sing/common/buf"
@@ -20,7 +21,7 @@ func TestUDPHeaderDecode(t *testing.T) {
 	}
 	defer message.data.Release()
 
-	packet := message.pack()
+	packet := udpcommon.Pack(message.data, message.headerSize(), message.writeHeader)
 	defer packet.Release()
 
 	var decoded udpMessage

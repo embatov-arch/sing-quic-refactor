@@ -3,6 +3,7 @@ package hysteria2
 import (
 	"bytes"
 	"errors"
+	"github.com/sagernet/sing-quic/internal/udpcommon"
 	"testing"
 
 	"github.com/sagernet/quic-go"
@@ -70,10 +71,10 @@ func TestUDPRefactorHeadroom(t *testing.T) {
 	}
 	m.data = buffer
 	original := &buffer.Bytes()[0]
-	expected := m.pack()
+	expected := udpcommon.Pack(m.data, m.headerSize(), m.writeHeader)
 	defer expected.Release()
 	failure := errors.New("send failure")
-	err := m.withPacked(func(data []byte) error {
+	err := udpcommon.WithPacked(m.data, m.headerSize(), m.writeHeader, func(data []byte) error {
 		if !bytes.Equal(data, expected.Bytes()) {
 			t.Fatal("header mismatch")
 		}
@@ -87,7 +88,7 @@ func TestUDPRefactorHeadroom(t *testing.T) {
 	}
 	// No headroom: the fallback still produces identical bytes.
 	m.data = buf.As(payload)
-	if err := m.withPacked(func(data []byte) error {
+	if err := udpcommon.WithPacked(m.data, m.headerSize(), m.writeHeader, func(data []byte) error {
 		if !bytes.Equal(data, expected.Bytes()) {
 			t.Fatal("fallback mismatch")
 		}

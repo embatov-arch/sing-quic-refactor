@@ -16,7 +16,7 @@ func TestSharedHysteriaWire(t *testing.T) {
 	data.Resize(64, 0)
 	_, _ = data.Write([]byte{1, 2, 3})
 	m := &udpMessage{sessionID: 0x01020304, fragmentTotal: 1, host: "example.org", port: 53, data: data}
-	expected := m.pack()
+	expected := udpcommon.Pack(m.data, m.headerSize(), m.writeHeader)
 	defer expected.Release()
 	if err := udpcommon.WithPacked(data, m.headerSize(), m.writeHeader, func(wire []byte) error {
 		if !bytes.Equal(wire, expected.Bytes()) || binary.BigEndian.Uint16(wire[m.headerSize()-2:m.headerSize()]) != 3 || binary.BigEndian.Uint32(wire[:4]) != m.sessionID {
@@ -66,7 +66,7 @@ func TestDirectUDPHeaderDecode(t *testing.T) {
 			data:          buf.As(payload),
 		}
 
-		packet := message.pack()
+		packet := udpcommon.Pack(message.data, message.headerSize(), message.writeHeader)
 		var decoded udpMessage
 
 		if err := decodeUDPMessage(&decoded, packet.Bytes()); err != nil {

@@ -66,10 +66,6 @@ func (m *udpMessage) writeHeader(buffer *buf.Buffer, payloadLen int) {
 	binary.BigEndian.PutUint16(tail[6:8], uint16(payloadLen))
 }
 
-func (m *udpMessage) pack() *buf.Buffer {
-	return udpcommon.Pack(m.data, m.headerSize(), m.writeHeader)
-}
-
 func (m *udpMessage) headerSize() int {
 	return 14 + len(m.host)
 }
