@@ -311,6 +311,7 @@ func decodeUDPMessage(message *udpMessage, data []byte) error {
 	}
 
 	message.host = string(data[6:offset])
+	wire := data
 	data = data[offset:]
 
 	if len(data) < 8 {
@@ -332,6 +333,7 @@ func decodeUDPMessage(message *udpMessage, data []byte) error {
 		return E.New("invalid data length")
 	}
 
-	message.data = buf.As(data[8:])
+	message.data = buf.As(wire)
+	message.data.Advance(offset + 8)
 	return nil
 }

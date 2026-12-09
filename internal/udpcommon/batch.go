@@ -41,24 +41,13 @@ func (r *BatchReader[T]) InitializeReadWaiter(
 	return false
 }
 
-func (r *BatchReader[T]) appendPacket(p *T) error {
+func (r *BatchReader[T]) appendPacket(p *T) {
 	buffer, destination := r.take(p)
 
-	if r.options.NeedHeadroom() {
-		next := r.options.NewBufferSize(buffer.Len())
-		_, err := next.Write(buffer.Bytes())
-		buffer.Release()
-		if err != nil {
-			next.Release()
-			return err
-		}
-		r.options.PostReturn(next)
-		buffer = next
-	}
+	buffer = r.options.Copy(buffer)
 
 	r.buffers = append(r.buffers, buffer)
 	r.destinations = append(r.destinations, destination)
-	return nil
 }
 
 func (r *BatchReader[T]) WaitReadPackets() (
@@ -76,9 +65,7 @@ func (r *BatchReader[T]) WaitReadPackets() (
 		if !ok {
 			return nil, nil, io.ErrClosedPipe
 		}
-		if err := r.appendPacket(p); err != nil {
-			return nil, nil, err
-		}
+		r.appendPacket(p)
 	case <-r.ctx.Done():
 		return nil, nil, io.ErrClosedPipe
 	case <-r.deadline():
@@ -91,12 +78,7 @@ func (r *BatchReader[T]) WaitReadPackets() (
 			if !ok {
 				return r.buffers, r.destinations, nil
 			}
-			if err := r.appendPacket(p); err != nil {
-				buf.ReleaseMulti(r.buffers)
-				clear(r.buffers)
-				clear(r.destinations)
-				return nil, nil, err
-			}
+			r.appendPacket(p)
 		default:
 			return r.buffers, r.destinations, nil
 		}

@@ -375,6 +375,7 @@ func decodeUDPMessage(message *udpMessage, data []byte) error {
 		return io.ErrUnexpectedEOF
 	}
 
-	message.data = buf.As(data[len(data)-reader.Len():])
+	message.data = buf.As(data)
+	message.data.Advance(len(data) - reader.Len())
 	return nil
 }

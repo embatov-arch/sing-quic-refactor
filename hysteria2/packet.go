@@ -300,6 +300,7 @@ func decodeUDPMessage(message *udpMessage, data []byte) error {
 	if len(message.destination) > 255 && len(M.ParseSocksaddr(message.destination).Fqdn) > 255 {
 		return E.New("fqdn too long")
 	}
-	message.data = buf.As(data[len(data)-reader.Len():])
+	message.data = buf.As(data)
+	message.data.Advance(len(data) - reader.Len())
 	return nil
 }

@@ -20,19 +20,9 @@ func (c *udpPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Sock
 	select {
 	case p := <-c.data:
 		destination = p.destination
-		if c.readWaitOptions.NeedHeadroom() {
-			buffer = c.readWaitOptions.NewPacketBuffer()
-			_, err = buffer.Write(p.data.Bytes())
-			p.releaseMessage()
-			if err != nil {
-				buffer.Release()
-				return
-			}
-			c.readWaitOptions.PostReturn(buffer)
-		} else {
-			buffer = p.data
-			p.release()
-		}
+		buffer = p.data
+		p.release()
+		buffer = c.readWaitOptions.Copy(buffer)
 		return
 	case <-c.ctx.Done():
 		return nil, M.Socksaddr{}, io.ErrClosedPipe
