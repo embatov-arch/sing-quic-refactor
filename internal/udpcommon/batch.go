@@ -13,7 +13,7 @@ import (
 type BatchReader[T any] struct {
 	ctx          context.Context
 	queue        <-chan *T
-	deadline     func() <-chan struct{}
+	deadline     func() chan struct{}
 	take         func(*T) (*buf.Buffer, M.Socksaddr)
 	options      N.ReadWaitOptions
 	buffers      []*buf.Buffer
@@ -23,7 +23,7 @@ type BatchReader[T any] struct {
 func NewBatchReader[T any](
 	ctx context.Context,
 	queue <-chan *T,
-	deadline func() <-chan struct{},
+	deadline func() chan struct{},
 	take func(*T) (*buf.Buffer, M.Socksaddr),
 ) *BatchReader[T] {
 	return &BatchReader[T]{
