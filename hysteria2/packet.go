@@ -54,13 +54,14 @@ func (m *udpMessage) releaseMessage() {
 }
 
 func (m *udpMessage) writeHeader(buffer *buf.Buffer, _ int) {
-	common.Must(
-		binary.Write(buffer, binary.BigEndian, m.sessionID),
-		binary.Write(buffer, binary.BigEndian, m.packetID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
-		protocol.WriteVString(buffer, m.destination),
-	)
+	h := buffer.Extend(8)
+
+	binary.BigEndian.PutUint32(h[:4], m.sessionID)
+	binary.BigEndian.PutUint16(h[4:6], m.packetID)
+	h[6] = m.fragmentID
+	h[7] = m.fragmentTotal
+
+	common.Must(protocol.WriteVString(buffer, m.destination))
 }
 
 func (m *udpMessage) pack() *buf.Buffer {

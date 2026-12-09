@@ -52,16 +52,17 @@ func (m *udpMessage) releaseMessage() {
 }
 
 func (m *udpMessage) writeHeader(buffer *buf.Buffer, payloadLen int) {
-	common.Must(
-		buffer.WriteByte(Version),
-		buffer.WriteByte(CommandPacket),
-		binary.Write(buffer, binary.BigEndian, m.sessionID),
-		binary.Write(buffer, binary.BigEndian, m.packetID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
-		binary.Write(buffer, binary.BigEndian, m.fragmentID),
-		binary.Write(buffer, binary.BigEndian, uint16(payloadLen)),
-		AddressSerializer.WriteAddrPort(buffer, m.destination),
-	)
+	h := buffer.Extend(10)
+
+	h[0] = Version
+	h[1] = CommandPacket
+	binary.BigEndian.PutUint16(h[2:4], m.sessionID)
+	binary.BigEndian.PutUint16(h[4:6], m.packetID)
+	h[6] = m.fragmentTotal
+	h[7] = m.fragmentID
+	binary.BigEndian.PutUint16(h[8:10], uint16(payloadLen))
+
+	common.Must(AddressSerializer.WriteAddrPort(buffer, m.destination))
 }
 
 func (m *udpMessage) pack() *buf.Buffer {

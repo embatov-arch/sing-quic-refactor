@@ -12,7 +12,6 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-quic/internal/udpcommon"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -52,16 +51,19 @@ func (m *udpMessage) releaseMessage() {
 }
 
 func (m *udpMessage) writeHeader(buffer *buf.Buffer, payloadLen int) {
-	common.Must(
-		binary.Write(buffer, binary.BigEndian, m.sessionID),
-		binary.Write(buffer, binary.BigEndian, uint16(len(m.host))),
-		common.Error(buffer.WriteString(m.host)),
-		binary.Write(buffer, binary.BigEndian, m.port),
-		binary.Write(buffer, binary.BigEndian, m.packetID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
-		binary.Write(buffer, binary.BigEndian, uint16(payloadLen)),
-	)
+	h := buffer.Extend(14 + len(m.host))
+
+	binary.BigEndian.PutUint32(h[:4], m.sessionID)
+	binary.BigEndian.PutUint16(h[4:6], uint16(len(m.host)))
+
+	offset := 6 + copy(h[6:], m.host)
+	tail := h[offset:]
+
+	binary.BigEndian.PutUint16(tail[:2], m.port)
+	binary.BigEndian.PutUint16(tail[2:4], m.packetID)
+	tail[4] = m.fragmentID
+	tail[5] = m.fragmentTotal
+	binary.BigEndian.PutUint16(tail[6:8], uint16(payloadLen))
 }
 
 func (m *udpMessage) pack() *buf.Buffer {
