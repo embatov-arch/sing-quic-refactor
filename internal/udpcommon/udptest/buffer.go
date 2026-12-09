@@ -12,7 +12,7 @@ import (
 
 type Reader interface {
 	N.PacketReadWaiter
-	N.PacketBatchReadCreator
+	N.PacketBatchReadWaitCreator
 }
 
 func CheckBufferReuse(
