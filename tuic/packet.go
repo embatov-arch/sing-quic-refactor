@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
-	"math"
 	"net"
 	"os"
 	"sync"
@@ -14,33 +12,21 @@ import (
 	"time"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-quic/internal/udpcommon"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/cache"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
 )
 
-var udpMessagePool = sync.Pool{
-	New: func() interface{} {
-		return new(udpMessage)
-	},
-}
+var udpMessagePool udpcommon.Pool[udpMessage]
 
 func allocMessage() *udpMessage {
-	message := udpMessagePool.Get().(*udpMessage)
+	message := udpMessagePool.Get()
 	message.referenced = true
 	return message
-}
-
-func releaseMessages(messages []*udpMessage) {
-	for _, message := range messages {
-		if message != nil {
-			message.releaseMessage()
-		}
-	}
 }
 
 type udpMessage struct {
@@ -57,7 +43,6 @@ func (m *udpMessage) release() {
 	if !m.referenced {
 		return
 	}
-	*m = udpMessage{}
 	udpMessagePool.Put(m)
 }
 
@@ -66,8 +51,7 @@ func (m *udpMessage) releaseMessage() {
 	m.release()
 }
 
-func (m *udpMessage) pack() *buf.Buffer {
-	buffer := buf.NewSize(m.headerSize() + m.data.Len())
+func (m *udpMessage) writeHeader(buffer *buf.Buffer, payloadLen int) {
 	common.Must(
 		buffer.WriteByte(Version),
 		buffer.WriteByte(CommandPacket),
@@ -75,45 +59,31 @@ func (m *udpMessage) pack() *buf.Buffer {
 		binary.Write(buffer, binary.BigEndian, m.packetID),
 		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
 		binary.Write(buffer, binary.BigEndian, m.fragmentID),
-		binary.Write(buffer, binary.BigEndian, uint16(m.data.Len())),
+		binary.Write(buffer, binary.BigEndian, uint16(payloadLen)),
 		AddressSerializer.WriteAddrPort(buffer, m.destination),
-		common.Error(buffer.Write(m.data.Bytes())),
 	)
-	return buffer
+}
+
+func (m *udpMessage) pack() *buf.Buffer {
+	return udpcommon.Pack(m.data, m.headerSize(), m.writeHeader)
 }
 
 func (m *udpMessage) headerSize() int {
 	return 10 + AddressSerializer.AddrPortLen(m.destination)
 }
 
-func fragUDPMessage(message *udpMessage, maxPacketSize int) []*udpMessage {
-	udpMTU := maxPacketSize - message.headerSize()
-	if message.data.Len() <= udpMTU {
-		return []*udpMessage{message}
+func makeFragment(message *udpMessage, payload []byte, id uint16, index, total uint8) *udpMessage {
+	part := allocMessage()
+	*part = *message
+	part.referenced = true
+	part.packetID = id
+	part.fragmentID = index
+	part.fragmentTotal = total
+	part.data = buf.As(payload)
+	if index != 0 {
+		part.destination = M.Socksaddr{}
 	}
-	var fragments []*udpMessage
-	originPacket := message.data.Bytes()
-	for remaining := len(originPacket); remaining > 0; remaining -= udpMTU {
-		fragment := allocMessage()
-		*fragment = *message
-		if remaining > udpMTU {
-			fragment.data = buf.As(originPacket[:udpMTU])
-			originPacket = originPacket[udpMTU:]
-		} else {
-			fragment.data = buf.As(originPacket)
-			originPacket = nil
-		}
-		fragments = append(fragments, fragment)
-	}
-	fragmentTotal := uint16(len(fragments))
-	for index, fragment := range fragments {
-		fragment.fragmentID = uint8(index)
-		fragment.fragmentTotal = uint8(fragmentTotal)
-		if index > 0 {
-			fragment.destination = M.Socksaddr{}
-		}
-	}
-	return fragments
+	return part
 }
 
 var (
@@ -128,7 +98,6 @@ type udpPacketConn struct {
 	quicConn        *quic.Conn
 	data            chan *udpMessage
 	udpStream       bool
-	udpMTU          int
 	packetId        atomic.Uint32
 	closeOnce       sync.Once
 	isServer        bool
@@ -149,7 +118,6 @@ func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, udpStream bool, 
 		isServer:     isServer,
 		defragger:    newUDPDefragger(),
 		onDestroy:    onDestroy,
-		udpMTU:       1200 - 3,
 		readDeadline: pipe.MakeDeadline(),
 	}
 }
@@ -202,32 +170,19 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	if !destination.IsIP() && len(destination.Fqdn) > 255 {
 		return E.New("fqdn too long")
 	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
 		referenced:    true,
 		sessionID:     c.sessionID,
-		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   destination,
 		data:          buffer,
 	}
 	defer message.release()
-	var err error
-	if !c.udpStream && c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-	} else {
-		err = c.writePacket(message)
+	if c.udpStream {
+		return c.writePacket(message)
 	}
-	if err == nil {
-		return nil
-	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize)-3 <= message.headerSize() {
-		return err
-	}
-	c.udpMTU = int(tooLargeErr.MaxDatagramPayloadSize) - 3
-	return c.writePackets(fragUDPMessage(message, c.udpMTU))
+	return sendUDPMessage(message, c.writePacket, c.nextPacketID)
 }
 
 func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -246,80 +201,41 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if !destination.IsIP() && len(destination.Fqdn) > 255 {
 		return 0, E.New("fqdn too long")
 	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
 		referenced:    true,
 		sessionID:     c.sessionID,
-		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   destination,
 		data:          buf.As(p),
 	}
 	defer message.release()
-	if !c.udpStream && c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-		if err == nil {
-			return len(p), nil
-		}
-	} else {
+	if c.udpStream {
 		err = c.writePacket(message)
+	} else {
+		err = sendUDPMessage(message, c.writePacket, c.nextPacketID)
 	}
-	if err == nil {
-		return len(p), nil
+	if err != nil {
+		return 0, err
 	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize)-3 <= message.headerSize() {
-		return
-	}
-	c.udpMTU = int(tooLargeErr.MaxDatagramPayloadSize) - 3
-	err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-	if err == nil {
-		return len(p), nil
-	}
-	return
+	return len(p), nil
 }
 
 func (c *udpPacketConn) inputPacket(message *udpMessage) {
-	if message.fragmentTotal <= 1 {
-		select {
-		case c.data <- message:
-		default:
-			message.releaseMessage()
-		}
-	} else {
-		newMessage := c.defragger.feed(message)
-		if newMessage != nil {
-			select {
-			case c.data <- newMessage:
-			default:
-				newMessage.releaseMessage()
-			}
-		}
-	}
+	udpcommon.Deliver(c.data, c.defragger.Feed(message, message.packetID, message.fragmentID, message.fragmentTotal, combineFragments), (*udpMessage).releaseMessage)
 }
 
-func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
-	if len(messages) > 1 {
-		defer releaseMessages(messages)
-	}
-	for _, message := range messages {
-		err := c.writePacket(message)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+func (c *udpPacketConn) nextPacketID() uint16 {
+	return udpcommon.NextID(&c.packetId)
+}
+
+func sendUDPMessage(message *udpMessage, send func(*udpMessage) error, nextID func() uint16) error {
+	return udpcommon.Send(message, message.data.Bytes(), (*udpMessage).headerSize, send, nextID, makeFragment, (*udpMessage).releaseMessage)
 }
 
 func (c *udpPacketConn) writePacket(message *udpMessage) error {
 	if !c.udpStream {
-		buffer := message.pack()
-		err := c.quicConn.SendDatagram(buffer.Bytes())
-		buffer.Release()
-		if err != nil {
-			return err
-		}
+		return udpcommon.WithPacked(message.data, message.headerSize(), message.writeHeader, c.quicConn.SendDatagram)
 	} else {
 		stream, err := c.quicConn.OpenUniStream()
 		if err != nil {
@@ -382,81 +298,24 @@ func (c *udpPacketConn) SetWriteDeadline(t time.Time) error {
 	return os.ErrInvalid
 }
 
-type udpDefragger struct {
-	packetMap *cache.LruCache[uint16, *packetItem]
-}
+type udpDefragger = udpcommon.Defragger[udpMessage]
 
 func newUDPDefragger() *udpDefragger {
-	return &udpDefragger{
-		packetMap: cache.New(
-			cache.WithAge[uint16, *packetItem](10),
-			cache.WithUpdateAgeOnGet[uint16, *packetItem](),
-			cache.WithEvict[uint16, *packetItem](func(key uint16, value *packetItem) {
-				releaseMessages(value.messages)
-			}),
-		),
-	}
+	return udpcommon.NewDefragger((*udpMessage).releaseMessage)
 }
 
-type packetItem struct {
-	access   sync.Mutex
-	messages []*udpMessage
-	count    uint8
-}
-
-func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
-	if m.fragmentTotal <= 1 {
-		return m
-	}
-	if m.fragmentID >= m.fragmentTotal {
-		m.releaseMessage()
+func combineFragments(parts []*udpMessage) *udpMessage {
+	data := udpcommon.Join(parts, func(m *udpMessage) *buf.Buffer { return m.data })
+	if data == nil {
 		return nil
 	}
-	item, _ := d.packetMap.LoadOrStore(m.packetID, newPacketItem)
-	item.access.Lock()
-	defer item.access.Unlock()
-	if int(m.fragmentTotal) != len(item.messages) {
-		releaseMessages(item.messages)
-		item.messages = make([]*udpMessage, m.fragmentTotal)
-		item.count = 1
-		item.messages[m.fragmentID] = m
-		return nil
-	}
-	if item.messages[m.fragmentID] != nil {
-		m.releaseMessage()
-		return nil
-	}
-	item.messages[m.fragmentID] = m
-	item.count++
-	if int(item.count) != len(item.messages) {
-		return nil
-	}
-	newMessage := allocMessage()
-	*newMessage = *item.messages[0]
-	var dataLength int
-	for _, message := range item.messages {
-		dataLength += message.data.Len()
-	}
-	if dataLength > 0 {
-		newMessage.data = buf.NewSize(dataLength)
-		for _, message := range item.messages {
-			common.Must1(newMessage.data.Write(message.data.Bytes()))
-			message.releaseMessage()
-		}
-		item.messages = nil
-		return newMessage
-	} else {
-		newMessage.releaseMessage()
-		for _, message := range item.messages {
-			message.releaseMessage()
-		}
-	}
-	item.messages = nil
-	return nil
-}
-
-func newPacketItem() *packetItem {
-	return new(packetItem)
+	result := allocMessage()
+	*result = *parts[0]
+	result.referenced = true
+	result.data = data
+	result.fragmentID = 0
+	result.fragmentTotal = 1
+	return result
 }
 
 func readUDPMessage(message *udpMessage, reader io.Reader) error {

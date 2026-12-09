@@ -22,6 +22,7 @@ import (
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
 	"github.com/sagernet/sing-quic/hysteria2/realm"
+	"github.com/sagernet/sing-quic/internal/connreuse"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -78,10 +79,8 @@ type Client struct {
 	realmOptions       *realm.Options
 	controlClient      *realm.ControlClient
 
-	connAccess sync.Mutex
-	conn       *clientQUICConnection
-	closeIdle  atomic.Bool
-	pending    *clientOffer
+	connections connreuse.Manager[clientQUICConnection]
+	closeIdle   atomic.Bool
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -172,47 +171,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) offer(ctx context.Context) (*clientQUICConnection, error) {
-	c.connAccess.Lock()
-	conn := c.conn
-	if conn != nil && conn.active() {
-		c.connAccess.Unlock()
-		return conn, nil
-	}
-	pending := c.pending
-	if pending != nil {
-		c.connAccess.Unlock()
-		select {
-		case <-pending.done:
-			return pending.conn, pending.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	// A pending offer is shared by concurrent callers. Do not derive offerCtx
-	// from the foreground request ctx: a timed-out request must stop waiting for
-	// the shared result, but it must not tear down the background QUIC dial that
-	// may still be reused by later requests. The connection attempt is owned by
-	// the client lifetime context instead.
-	offerCtx := c.ctx
-	if offerCtx == nil {
-		offerCtx = context.Background()
-	}
-	offerCtx, cancel := context.WithCancelCause(offerCtx)
-	pending = &clientOffer{
-		done:   make(chan struct{}),
-		cancel: cancel,
-	}
-	c.pending = pending
-	c.connAccess.Unlock()
-
-	go c.completeOffer(pending, offerCtx)
-
-	select {
-	case <-pending.done:
-		return pending.conn, pending.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return c.connections.Offer(ctx, c.ctx, (*clientQUICConnection).active, c.offerNew, (*clientQUICConnection).closeWithError)
 }
 
 func (c *Client) offerWithStream(ctx context.Context) (*clientQUICConnection, error) {
@@ -224,37 +183,6 @@ func (c *Client) offerWithStream(ctx context.Context) (*clientQUICConnection, er
 		if conn.acquireStream() {
 			return conn, nil
 		}
-	}
-}
-
-func (c *Client) completeOffer(pending *clientOffer, offerCtx context.Context) {
-	conn, err := c.offerNew(offerCtx)
-	pending.cancel(nil)
-
-	discardErr := err
-	shouldDiscard := false
-	c.connAccess.Lock()
-	if pending.discarded {
-		shouldDiscard = true
-		if pending.cause != nil {
-			discardErr = pending.cause
-		}
-		pending.err = discardErr
-	} else {
-		pending.conn = conn
-		pending.err = err
-		if err == nil {
-			c.conn = conn
-		}
-	}
-	if c.pending == pending {
-		c.pending = nil
-	}
-	close(pending.done)
-	c.connAccess.Unlock()
-
-	if shouldDiscard && conn != nil {
-		conn.closeWithError(discardErr)
 	}
 }
 
@@ -664,22 +592,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 }
 
 func (c *Client) CloseWithError(err error) error {
-	c.connAccess.Lock()
-	conn := c.conn
-	c.conn = nil
-	pending := c.pending
-	if pending != nil {
-		pending.discarded = true
-		pending.cause = err
-	}
-	c.connAccess.Unlock()
-
-	if pending != nil {
-		pending.cancel(err)
-	}
-	if conn != nil {
-		conn.closeWithError(err)
-	}
+	c.connections.Close(err, (*clientQUICConnection).closeWithError)
 	return nil
 }
 
@@ -691,27 +604,11 @@ func (c *Client) SetKeepIdleConnections(keep bool) {
 }
 
 func (c *Client) CloseIdleConnections() {
-	c.connAccess.Lock()
-	conn := c.conn
-	c.connAccess.Unlock()
+	conn := c.connections.Current()
 	if conn == nil {
 		return
 	}
-	conn.access.Lock()
-	closed := conn.streams == 0 && len(conn.udpConnMap) == 0 && conn.markClosedLocked(os.ErrClosed)
-	conn.access.Unlock()
-	if closed {
-		conn.closeTransport()
-	}
-}
-
-type clientOffer struct {
-	done      chan struct{}
-	cancel    func(error)
-	conn      *clientQUICConnection
-	err       error
-	discarded bool
-	cause     error
+	connreuse.UpdateIdle(&conn.access, nil, func() bool { return conn.streams == 0 && len(conn.udpConnMap) == 0 }, conn.markClosedLocked, conn.closeTransport)
 }
 
 type clientQUICConnection struct {
@@ -728,75 +625,27 @@ type clientQUICConnection struct {
 }
 
 func (c *clientQUICConnection) active() bool {
-	select {
-	case <-c.quicConn.Context().Done():
-		return false
-	default:
-	}
-	select {
-	case <-c.connDone:
-		return false
-	default:
-	}
-	return true
+	return connreuse.Active(c.quicConn.Context().Done(), c.connDone)
 }
 
 func (c *clientQUICConnection) acquireStream() bool {
-	c.access.Lock()
-	defer c.access.Unlock()
-	select {
-	case <-c.connDone:
-		return false
-	default:
-	}
-	c.streams++
-	return true
+	return connreuse.AcquireStream(&c.access, c.connDone, &c.streams)
 }
 
 func (c *clientQUICConnection) releaseStream(keepSession bool) {
-	c.access.Lock()
-	c.streams--
-	closed := c.closeIdle.Load() && !keepSession && c.streams == 0 && len(c.udpConnMap) == 0 && c.markClosedLocked(os.ErrClosed)
-	c.access.Unlock()
-	if closed {
-		c.closeTransport()
-	}
+	connreuse.UpdateIdle(&c.access, func() { c.streams-- }, func() bool { return c.closeIdle.Load() && !keepSession && c.streams == 0 && len(c.udpConnMap) == 0 }, c.markClosedLocked, c.closeTransport)
 }
 
 func (c *clientQUICConnection) releaseUDPSession(sessionID uint32) {
-	c.access.Lock()
-	delete(c.udpConnMap, sessionID)
-	closed := c.closeIdle.Load() && c.streams == 0 && len(c.udpConnMap) == 0 && c.markClosedLocked(os.ErrClosed)
-	c.access.Unlock()
-	if closed {
-		c.closeTransport()
-	}
+	connreuse.UpdateIdle(&c.access, func() { delete(c.udpConnMap, sessionID) }, func() bool { return c.closeIdle.Load() && c.streams == 0 && len(c.udpConnMap) == 0 }, c.markClosedLocked, c.closeTransport)
 }
 
 func (c *clientQUICConnection) markClosedLocked(err error) bool {
-	select {
-	case <-c.connDone:
-		return false
-	default:
-	}
-	c.connErr = err
-	close(c.connDone)
-	return true
+	return connreuse.MarkClosed(c.connDone, &c.connErr, err)
 }
 
 func (c *clientQUICConnection) closeWithError(err error) {
-	c.access.Lock()
-	if !c.markClosedLocked(err) {
-		c.access.Unlock()
-		return
-	}
-	udpConnMap := c.udpConnMap
-	c.udpConnMap = make(map[uint32]*udpPacketConn)
-	c.access.Unlock()
-	for _, udpConn := range udpConnMap {
-		udpConn.closeWithError(err)
-	}
-	c.closeTransport()
+	connreuse.CloseSessions(&c.access, &c.udpConnMap, c.markClosedLocked, (*udpPacketConn).closeWithError, c.closeTransport, err)
 }
 
 func (c *clientQUICConnection) closeTransport() {
