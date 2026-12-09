@@ -89,7 +89,18 @@ func makeFragment(message *udpMessage, payload []byte, id uint16, index, total u
 	return part
 }
 
+func parseUDPAddress(address string) M.Socksaddr {
+	return M.ParseSocksaddr(address).Unwrap()
+}
+
+func (c *udpPacketConn) parseAddress(address string) M.Socksaddr {
+	return c.readAddress.Get(address, parseUDPAddress)
+}
+
 type udpPacketConn struct {
+	readAddress  udpcommon.AddressCache[string, M.Socksaddr]
+	writeAddress udpcommon.AddressCache[M.Socksaddr, string]
+
 	ctx             context.Context
 	cancel          context.CancelCauseFunc
 	sessionID       uint32
@@ -120,7 +131,7 @@ func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr,
 	select {
 	case p := <-c.data:
 		_, err = buffer.ReadOnceFrom(p.data)
-		destination = M.ParseSocksaddr(p.destination).Unwrap()
+		destination = c.parseAddress(p.destination)
 		p.releaseMessage()
 		return
 	case <-c.ctx.Done():
@@ -134,7 +145,7 @@ func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	select {
 	case pkt := <-c.data:
 		n = copy(p, pkt.data.Bytes())
-		destination := M.ParseSocksaddr(pkt.destination).Unwrap()
+		destination := c.parseAddress(pkt.destination)
 		if destination.IsDomain() {
 			addr = destination
 		} else {
@@ -167,7 +178,7 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 		referenced:    true,
 		sessionID:     c.sessionID,
 		fragmentTotal: 1,
-		destination:   destination.String(),
+		destination:   c.writeAddress.Get(destination, M.Socksaddr.String),
 		data:          buffer,
 	}
 	defer message.release()

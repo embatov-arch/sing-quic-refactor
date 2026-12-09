@@ -85,7 +85,33 @@ func makeFragment(message *udpMessage, payload []byte, id uint16, index, total u
 	return part
 }
 
+type udpAddressKey struct {
+	host string
+	port uint16
+}
+
+func (a udpAddressKey) parse() M.Socksaddr {
+	return M.ParseSocksaddrHostPort(a.host, a.port).Unwrap()
+}
+
+func (c *udpPacketConn) parseAddress(host string, port uint16) M.Socksaddr {
+	return c.readAddress.Get(
+		udpAddressKey{host: host, port: port},
+		udpAddressKey.parse,
+	)
+}
+
+func (c *udpPacketConn) formatAddress(address M.Socksaddr) string {
+	if !address.IsIP() {
+		return address.AddrString()
+	}
+	return c.writeAddress.Get(address, M.Socksaddr.AddrString)
+}
+
 type udpPacketConn struct {
+	readAddress  udpcommon.AddressCache[udpAddressKey, M.Socksaddr]
+	writeAddress udpcommon.AddressCache[M.Socksaddr, string]
+
 	ctx             context.Context
 	cancel          context.CancelCauseFunc
 	sessionID       uint32
@@ -116,7 +142,7 @@ func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr,
 	select {
 	case p := <-c.data:
 		_, err = buffer.ReadOnceFrom(p.data)
-		destination = M.ParseSocksaddrHostPort(p.host, p.port).Unwrap()
+		destination = c.parseAddress(p.host, p.port)
 		p.releaseMessage()
 		return
 	case <-c.ctx.Done():
@@ -130,7 +156,7 @@ func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	select {
 	case pkt := <-c.data:
 		n = copy(p, pkt.data.Bytes())
-		destination := M.ParseSocksaddrHostPort(pkt.host, pkt.port).Unwrap()
+		destination := c.parseAddress(pkt.host, pkt.port)
 		if destination.IsDomain() {
 			addr = destination
 		} else {
@@ -163,7 +189,7 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 		referenced:    true,
 		sessionID:     c.sessionID,
 		fragmentTotal: 1,
-		host:          destination.AddrString(),
+		host:          c.formatAddress(destination),
 		port:          destination.Port,
 		data:          buffer,
 	}
@@ -189,7 +215,7 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		referenced:    true,
 		sessionID:     c.sessionID,
 		fragmentTotal: 1,
-		host:          destination.AddrString(),
+		host:          c.formatAddress(destination),
 		port:          destination.Port,
 		data:          buf.As(p),
 	}

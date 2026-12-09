@@ -19,7 +19,7 @@ func (c *udpPacketConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCop
 func (c *udpPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Socksaddr, err error) {
 	select {
 	case p := <-c.data:
-		destination = M.ParseSocksaddr(p.destination).Unwrap()
+		destination = c.parseAddress(p.destination)
 		if c.readWaitOptions.NeedHeadroom() {
 			buffer = c.readWaitOptions.NewPacketBuffer()
 			_, err = buffer.Write(p.data.Bytes())
@@ -47,7 +47,7 @@ func (c *udpPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, 
 		c.data,
 		c.readDeadline.Wait,
 		func(p *udpMessage) (*buf.Buffer, M.Socksaddr) {
-			destination := M.ParseSocksaddr(p.destination).Unwrap()
+			destination := c.parseAddress(p.destination)
 			buffer := p.data
 			p.release()
 			return buffer, destination

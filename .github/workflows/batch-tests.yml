@@ -31,3 +31,10 @@ jobs:
             ./hysteria \
             ./hysteria2 \
             ./tuic
+
+      - name: Address conversion benchmarks
+        run: |
+          go test -run '^$' \
+            -bench '^BenchmarkAddressCache$' \
+            -benchmem -count=3 \
+            ./internal/udpcommon
