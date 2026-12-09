@@ -1,6 +1,8 @@
 name: sing-quic refactor tests
 on:
   workflow_dispatch:
+  push:
+    branches: [test/sing-quic-v1]
 permissions:
   contents: read
 jobs:
