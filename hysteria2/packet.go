@@ -275,23 +275,22 @@ func combineFragments(parts []*udpMessage) *udpMessage {
 }
 
 func decodeUDPMessage(message *udpMessage, data []byte) error {
-	reader := bytes.NewReader(data)
-	err := binary.Read(reader, binary.BigEndian, &message.sessionID)
-	if err != nil {
-		return err
+	if len(data) < 8 {
+		switch len(data) {
+		case 0, 4, 6, 7:
+			return io.EOF
+		default:
+			return io.ErrUnexpectedEOF
+		}
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.packetID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentID)
-	if err != nil {
-		return err
-	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentTotal)
-	if err != nil {
-		return err
-	}
+
+	message.sessionID = binary.BigEndian.Uint32(data[0:4])
+	message.packetID = binary.BigEndian.Uint16(data[4:6])
+	message.fragmentID = data[6]
+	message.fragmentTotal = data[7]
+
+	reader := bytes.NewReader(data[8:])
+	var err error
 	message.destination, err = protocol.ReadVString(reader)
 	if err != nil {
 		return err
