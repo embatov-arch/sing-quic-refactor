@@ -1,6 +1,8 @@
 package tuic
 
 import (
+	"github.com/sagernet/sing-quic/internal/udpcommon"
+
 	"io"
 	"os"
 
@@ -37,4 +39,18 @@ func (c *udpPacketConn) WaitReadPacket() (buffer *buf.Buffer, destination M.Sock
 	case <-c.readDeadline.Wait():
 		return nil, M.Socksaddr{}, os.ErrDeadlineExceeded
 	}
+}
+
+func (c *udpPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	return udpcommon.NewBatchReader(
+		c.ctx,
+		c.data,
+		c.readDeadline.Wait,
+		func(p *udpMessage) (*buf.Buffer, M.Socksaddr) {
+			destination := p.destination
+			buffer := p.data
+			p.release()
+			return buffer, destination
+		},
+	), true
 }
