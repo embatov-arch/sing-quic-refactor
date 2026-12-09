@@ -68,17 +68,36 @@ func (m *udpMessage) releaseMessage() {
 	m.release()
 }
 
-func (m *udpMessage) pack() *buf.Buffer {
-	buffer := buf.NewSize(m.headerSize() + m.data.Len())
+func (m *udpMessage) writeHeader(buffer *buf.Buffer) {
 	common.Must(
 		binary.Write(buffer, binary.BigEndian, m.sessionID),
 		binary.Write(buffer, binary.BigEndian, m.packetID),
 		binary.Write(buffer, binary.BigEndian, m.fragmentID),
 		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
 		protocol.WriteVString(buffer, m.destination),
-		common.Error(buffer.Write(m.data.Bytes())),
 	)
+}
+
+func (m *udpMessage) pack() *buf.Buffer {
+	buffer := buf.NewSize(m.headerSize() + m.data.Len())
+	m.writeHeader(buffer)
+	common.Must(common.Error(buffer.Write(m.data.Bytes())))
 	return buffer
+}
+
+// SendDatagram copies the bytes before it returns. Use existing headroom
+// where available and restore the original payload view even on an error.
+func (m *udpMessage) withPacked(send func([]byte) error) error {
+	headerSize := m.headerSize()
+	if m.data.Start() >= headerSize {
+		header := buf.With(m.data.ExtendHeader(headerSize))
+		defer m.data.Advance(headerSize)
+		m.writeHeader(header)
+		return send(m.data.Bytes())
+	}
+	buffer := m.pack()
+	defer buffer.Release()
+	return send(buffer.Bytes())
 }
 
 func (m *udpMessage) headerSize() int {
@@ -122,7 +141,6 @@ type udpPacketConn struct {
 	sessionID       uint32
 	quicConn        *quic.Conn
 	data            chan *udpMessage
-	udpMTU          int
 	packetId        atomic.Uint32
 	closeOnce       sync.Once
 	defragger       *udpDefragger
@@ -138,7 +156,6 @@ func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()
 		cancel:       cancel,
 		quicConn:     quicConn,
 		data:         make(chan *udpMessage, 64),
-		udpMTU:       1200 - 3,
 		defragger:    newUDPDefragger(),
 		onDestroy:    onDestroy,
 		readDeadline: pipe.MakeDeadline(),
@@ -191,30 +208,16 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	if !destination.IsIP() && len(destination.Fqdn) > 255 {
 		return E.New("fqdn too long")
 	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
+		referenced:    true,
 		sessionID:     c.sessionID,
-		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   destination.String(),
 		data:          buffer,
 	}
-	defer message.releaseMessage()
-	var err error
-	if c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-	} else {
-		err = c.writePacket(message)
-	}
-	if err == nil {
-		return nil
-	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize-3) <= message.headerSize() {
-		return err
-	}
-	return c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
+	defer message.release()
+	return sendUDPMessage(message, c.writePacket, c.nextPacketID)
 }
 
 func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -230,36 +233,19 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	if !destination.IsIP() && len(destination.Fqdn) > 255 {
 		return 0, E.New("fqdn too long")
 	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
+		referenced:    true,
 		sessionID:     c.sessionID,
-		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   addr.String(),
 		data:          buf.As(p),
 	}
-	defer message.releaseMessage()
-	if c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-		if err == nil {
-			return len(p), nil
-		}
-	} else {
-		err = c.writePacket(message)
+	defer message.release()
+	if err = sendUDPMessage(message, c.writePacket, c.nextPacketID); err != nil {
+		return 0, err
 	}
-	if err == nil {
-		return len(p), nil
-	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) || int(tooLargeErr.MaxDatagramPayloadSize-3) <= message.headerSize() {
-		return
-	}
-	err = c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
-	if err == nil {
-		return len(p), nil
-	}
-	return
+	return len(p), nil
 }
 
 func (c *udpPacketConn) inputPacket(message *udpMessage) {
@@ -281,11 +267,37 @@ func (c *udpPacketConn) inputPacket(message *udpMessage) {
 	}
 }
 
-func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
-	defer releaseMessages(messages)
-	for _, message := range messages {
-		err := c.writePacket(message)
-		if err != nil {
+func (c *udpPacketConn) nextPacketID() uint16 {
+	return uint16((c.packetId.Add(1)-1)%math.MaxUint16 + 1)
+}
+
+// Send an unfragmented message first. Only the QUIC engine determines its
+// current datagram limit. A rejected oversized message has not been queued.
+func sendUDPMessage(message *udpMessage, send func(*udpMessage) error, nextID func() uint16) error {
+	err := send(message)
+	if err == nil {
+		return nil
+	}
+	var tooLarge *quic.DatagramTooLargeError
+	if !errors.As(err, &tooLarge) {
+		return err
+	}
+	maxSize := tooLarge.MaxDatagramPayloadSize
+	headerSize := int64(message.headerSize())
+	payloadLimit := maxSize - headerSize
+	if payloadLimit <= 0 || payloadLimit >= int64(message.data.Len()) {
+		return err
+	}
+	// Fragment Count is an unsigned byte on the wire.
+	if (int64(message.data.Len())+payloadLimit-1)/payloadLimit > 255 {
+		return err
+	}
+	message.packetID = nextID()
+	fragments := fragUDPMessage(message, int(maxSize))
+	defer releaseMessages(fragments)
+	for _, fragment := range fragments {
+		if err := send(fragment); err != nil {
+			// No retransmission of partially sent UDP messages.
 			return err
 		}
 	}
@@ -293,9 +305,7 @@ func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
 }
 
 func (c *udpPacketConn) writePacket(message *udpMessage) error {
-	buffer := message.pack()
-	defer buffer.Release()
-	return c.quicConn.SendDatagram(buffer.Bytes())
+	return message.withPacked(c.quicConn.SendDatagram)
 }
 
 func (c *udpPacketConn) Close() error {

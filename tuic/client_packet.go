@@ -4,25 +4,17 @@ import (
 	"io"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/sing-quic/internal/udprecv"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
 func (c *Client) loopMessages(conn *clientQUICConnection) {
-	for {
-		message, err := conn.quicConn.ReceiveDatagram(c.ctx)
-		if err != nil {
-			conn.closeWithError(E.Cause(err, "receive message"))
-			return
-		}
-		go func() {
-			hErr := c.handleMessage(conn, message)
-			if hErr != nil {
-				conn.closeWithError(E.Cause(hErr, "handle message"))
-			}
-		}()
-	}
+	err := udprecv.Loop(c.ctx, conn.quicConn.ReceiveDatagram, func(message []byte) error {
+		return c.handleMessage(conn, message)
+	})
+	conn.closeWithError(err)
 }
 
 func (c *Client) handleMessage(conn *clientQUICConnection, data []byte) error {

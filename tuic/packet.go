@@ -205,13 +205,14 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
+		referenced:    true,
 		sessionID:     c.sessionID,
 		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   destination,
 		data:          buffer,
 	}
-	defer message.releaseMessage()
+	defer message.release()
 	var err error
 	if !c.udpStream && c.udpMTU > message.headerSize() && buffer.Len() > c.udpMTU-message.headerSize() {
 		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
@@ -248,13 +249,14 @@ func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
 	message := allocMessage()
 	*message = udpMessage{
+		referenced:    true,
 		sessionID:     c.sessionID,
 		packetID:      packetId,
 		fragmentTotal: 1,
 		destination:   destination,
 		data:          buf.As(p),
 	}
-	defer message.releaseMessage()
+	defer message.release()
 	if !c.udpStream && c.udpMTU > message.headerSize() && len(p) > c.udpMTU-message.headerSize() {
 		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
 		if err == nil {
@@ -298,7 +300,9 @@ func (c *udpPacketConn) inputPacket(message *udpMessage) {
 }
 
 func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
-	defer releaseMessages(messages)
+	if len(messages) > 1 {
+		defer releaseMessages(messages)
+	}
 	for _, message := range messages {
 		err := c.writePacket(message)
 		if err != nil {
